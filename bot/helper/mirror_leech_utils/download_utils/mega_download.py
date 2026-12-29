@@ -121,7 +121,14 @@ async def add_mega_download(listener, path):
         return
 
     async_api = None
+    api = None
+    folder_api = None
+    mega_listener = None
+    folder_listener = None
+    dl_listener = None
+    node = None
     mega_base = ""
+    is_folder = False
     try:
         sdk_gid = token_hex(5)
         await makedirs(path, exist_ok=True)
@@ -142,7 +149,14 @@ async def add_mega_download(listener, path):
         subfolder_handle = get_mega_subfolder_handle(listener.link)
 
         if is_folder:
-            async_api.folder_api = folder_api = MegaApi("", mega_dir, "WZML-X", 4)
+            folder_dir = os.path.join(mega_base, "folder")
+            await makedirs(folder_dir, exist_ok=True)
+            async_api.folder_api = folder_api = MegaApi("", folder_dir, "WZML-X", 4)
+            folder_listener = MegaFolderListener(async_api, listener)
+            async_api._folder_listener = folder_listener
+            folder_api.addListener(folder_listener)
+            folder_api._listener_ref = folder_listener
+            dl_listener = folder_listener
 
             # Authenticate folder API with the configured premium MEGA account.
             if mega_email and mega_password:
@@ -167,17 +181,33 @@ async def add_mega_download(listener, path):
                 LOGGER.info("Mega: premium account auth applied to folder API")
                 del account_auth
 
-            folder_listener = MegaFolderListener(async_api, listener)
-            async_api._folder_listener = folder_listener
-            folder_api.addListener(folder_listener)
-            folder_api._listener_ref = folder_listener
-            dl_listener = folder_listener
-
-            await async_api.loginToFolder(listener.link)
-            if listener.is_cancelled or dl_listener.is_cancelled:
-                return
-            if dl_listener.error:
-                await listener.on_download_error(_mega_error_format(dl_listener.error))
+            login_ok = False
+            for attempt in range(3):
+                dl_listener.error = None
+                await async_api.loginToFolder(listener.link)
+                if listener.is_cancelled or dl_listener.is_cancelled:
+                    return
+                if not dl_listener.error:
+                    login_ok = True
+                    break
+                err_code = str(dl_listener.error).strip().split(" ", 1)[0]
+                if err_code in ("-13", "-18") and attempt < 2:
+                    LOGGER.warning(
+                        "Mega: loginToFolder failed (%s), retrying attempt %s/3",
+                        dl_listener.error,
+                        attempt + 2,
+                    )
+                    await asleep(2**attempt)
+                    if listener.is_cancelled or dl_listener.is_cancelled:
+                        return
+                    continue
+                break
+            if not login_ok:
+                await listener.on_download_error(
+                    _mega_error_format(
+                        dl_listener.error or "Failed to login to MEGA folder"
+                    )
+                )
                 return
             await async_api.fetchNodes(api=folder_api)
             await asleep(0)
@@ -243,6 +273,11 @@ async def add_mega_download(listener, path):
                     return
             await async_api.getPublicNode(listener.link)
             if listener.is_cancelled or mega_listener.is_cancelled:
+                return
+            if mega_listener.error:
+                await listener.on_download_error(
+                    _mega_error_format(mega_listener.error)
+                )
                 return
             node = mega_listener.public_node
             if not node:
@@ -389,24 +424,47 @@ async def add_mega_download(listener, path):
         if not listener.is_cancelled:
             await listener.on_download_error(f"Internal error: {e}")
     finally:
+        node = None
+        if folder_listener is not None:
+            folder_listener._children = None
+            folder_listener.node = None
+            folder_listener.public_node = None
+        if mega_listener is not None:
+            mega_listener.node = None
+            mega_listener.public_node = None
         if async_api is not None:
-            if not is_folder:
-                async with _MEGA_SDK_LOCK:
+            async with _MEGA_SDK_LOCK:
+                with suppress(Exception):
+                    await async_api.logout()
+                if (
+                    async_api.folder_api is not None
+                    and async_api._folder_listener is not None
+                ):
                     with suppress(Exception):
-                        await async_api.logout()
-                    if (
-                        async_api.api is not None
-                        and async_api._mega_listener is not None
-                    ):
-                        with suppress(Exception):
-                            async_api.api.removeListener(async_api._mega_listener)
-                    if (
-                        async_api.folder_api is not None
-                        and async_api._folder_listener is not None
-                    ):
-                        with suppress(Exception):
-                            async_api.folder_api.removeListener(
-                                async_api._folder_listener
-                            )
+                        async_api.folder_api.removeListener(
+                            async_api._folder_listener
+                        )
+                if (
+                    async_api.api is not None
+                    and async_api._mega_listener is not None
+                ):
+                    with suppress(Exception):
+                        async_api.api.removeListener(async_api._mega_listener)
+                if async_api.folder_api is not None:
+                    with suppress(Exception):
+                        async_api.folder_api._listener_ref = None
+                if async_api.api is not None:
+                    with suppress(Exception):
+                        async_api.api._listener_ref = None
+                async_api.folder_api = None
+                async_api.api = None
+                async_api._folder_listener = None
+                async_api._mega_listener = None
+        api = None
+        folder_api = None
+        mega_listener = None
+        folder_listener = None
+        dl_listener = None
         await _release_link(listener.link)
-        await clean_download(mega_base)
+        if mega_base:
+            await clean_download(mega_base)
