@@ -61,7 +61,7 @@ MEGA_ERRORS = {
     -16: "Account or file(s) blocked/banned",
     -15: "Session expired or decryption key error",
     -14: "Encryption/decryption error",
-    -13: "Incomplete transfer",
+    -13: "Incomplete request or transfer",
     -12: "File(s) already exist",
     -11: "File(s) Access Denied",
     -10: "Circular linkage detected",
@@ -101,6 +101,8 @@ class AsyncMega:
         self.folder_api = None
         self._folder_listener = None
         self._request_future = None
+        self._api_logged_in = False
+        self._folder_logged_in = False
 
     def _download_api(self):
         return self.folder_api or self.api
@@ -152,10 +154,14 @@ class AsyncMega:
                     f"{fn_name} ({expected_source})"
                 )
                 LOGGER.error(msg)
-                for attr in ("_mega_listener", "_folder_listener"):
-                    lst = getattr(self, attr, None)
-                    if lst is not None and not lst.error:
-                        lst.error = msg
+                target_attr = (
+                    "_folder_listener"
+                    if expected_source == "folder"
+                    else "_mega_listener"
+                )
+                lst = getattr(self, target_attr, None)
+                if lst is not None and not lst.error:
+                    lst.error = msg
                 if (
                     self._transfer_future is not None
                     and not self._transfer_future.done()
@@ -306,36 +312,48 @@ class AsyncMega:
                 self._export_event = None
 
     async def logout(self):
-        if self.folder_api:
+        if self.folder_api and self._folder_logged_in:
             await self.run(
                 self.folder_api.logout,
                 False,
                 None,
                 expected_type=self._request_type_for_name("logout"),
+                expected_source="folder",
                 timeout=_LOGOUT_TIMEOUT_SECONDS,
             )
-        if self.api:
+            self._folder_logged_in = False
+        if self.api and self._api_logged_in:
             await self.run(
                 self.api.logout,
                 False,
                 None,
                 expected_type=self._request_type_for_name("logout"),
+                expected_source="main",
                 timeout=_LOGOUT_TIMEOUT_SECONDS,
             )
+            self._api_logged_in = False
 
     async def fetchNodes(self, api=None):
-        api = api or self.api
+        target_api = api or self.api
+        expected_source = (
+            "folder"
+            if (self.folder_api is not None and target_api is self.folder_api)
+            else "main"
+        )
         return await self.run(
-            api.fetchNodes,
+            target_api.fetchNodes,
             expected_type=self._request_type_for_name("fetchNodes"),
+            expected_source=expected_source,
         )
 
     async def loginToFolder(self, link):
-        api = self.folder_api or self.api
+        target_api = self.folder_api or self.api
+        expected_source = "folder" if self.folder_api is not None else "main"
         return await self.run(
-            api.loginToFolder,
+            target_api.loginToFolder,
             link,
             expected_type=self._request_type_for_name("loginToFolder"),
+            expected_source=expected_source,
         )
 
     async def startDownload(
@@ -566,8 +584,9 @@ class MegaAppListener(MegaListener):
             err_code = error.getErrorCode() if error else MegaError.API_OK
             if err_code != MegaError.API_OK:
                 if self.is_cancelled:
-                    self._set_request_event()
-                    self._set_transfer_event()
+                    if self._is_expected_source(source):
+                        self._set_request_event()
+                        self._set_transfer_event()
                     return
                 if err_code in (MegaError.API_EAGAIN, MegaError.API_ERATELIMIT):
                     return
@@ -582,9 +601,13 @@ class MegaAppListener(MegaListener):
                 self._set_transfer_event()
                 return
 
+            if request_type == MegaRequest.TYPE_LOGIN:
+                self._async_api._api_logged_in = True
+
             if self.is_cancelled:
-                self._set_request_event()
-                self._set_transfer_event()
+                if self._is_expected_source(source):
+                    self._set_request_event()
+                    self._set_transfer_event()
                 return
 
             LOGGER.info(
@@ -604,13 +627,6 @@ class MegaAppListener(MegaListener):
                         self._size = self.public_node.getSize()
                     except Exception:
                         pass
-            elif request_type == MegaRequest.TYPE_LOGIN:
-                try:
-                    fut = self._async_api._request_future
-                    if fut is not None and not fut.done():
-                        fut.set_result(True)
-                except Exception:
-                    pass
             elif request_type == MegaRequest.TYPE_FETCH_NODES:
                 root_node = api.getRootNode()
                 if not root_node:
@@ -639,12 +655,6 @@ class MegaAppListener(MegaListener):
                     node = api.getNodeByHandle(handle) if handle else None
                     if node:
                         self._created_folder_node = node
-                except Exception:
-                    pass
-                try:
-                    fut = self._async_api._request_future
-                    if fut is not None and not fut.done():
-                        fut.set_result(True)
                 except Exception:
                     pass
             elif request_type == MegaRequest.TYPE_IMPORT_LINK:
@@ -1012,14 +1022,15 @@ class MegaFolderListener(MegaListener):
                 pass
         return target_match
 
-    def onRequestFinish(self, api, request, error, source="main"):
+    def onRequestFinish(self, api, request, error, source="folder"):
         try:
             request_type = request.getType()
             err_code = error.getErrorCode() if error else MegaError.API_OK
             if err_code != MegaError.API_OK:
                 if self.is_cancelled:
-                    self._set_request_event()
-                    self._set_transfer_event()
+                    if self._is_expected_source(source):
+                        self._set_request_event()
+                        self._set_transfer_event()
                     return
                 if err_code in (MegaError.API_EAGAIN, MegaError.API_ERATELIMIT):
                     return
@@ -1034,14 +1045,12 @@ class MegaFolderListener(MegaListener):
                 self._set_transfer_event()
                 return
 
+            if request_type == MegaRequest.TYPE_LOGIN:
+                self._async_api._folder_logged_in = True
+
             if self.is_cancelled:
-                self._set_request_event()
-                try:
-                    fut = self._async_api._request_future
-                    if fut is not None and not fut.done():
-                        fut.set_result(True)
-                except Exception:
-                    pass
+                if self._is_expected_source(source):
+                    self._set_request_event()
                 return
 
             LOGGER.info(
@@ -1050,14 +1059,7 @@ class MegaFolderListener(MegaListener):
                 source,
                 err_code,
             )
-            if request_type == MegaRequest.TYPE_LOGIN:
-                try:
-                    fut = self._async_api._request_future
-                    if fut is not None and not fut.done():
-                        fut.set_result(True)
-                except Exception:
-                    pass
-            elif request_type == MegaRequest.TYPE_FETCH_NODES:
+            if request_type == MegaRequest.TYPE_FETCH_NODES:
                 root_node = api.getRootNode()
                 if not root_node:
                     try:
