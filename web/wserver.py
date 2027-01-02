@@ -2,7 +2,13 @@
 import sys
 from os import getenv
 
-if sys.version_info < (3, 13) and getenv("DISABLE_UVLOOP", "").lower() not in ("true", "1", "yes"):
+# Default to standard asyncio for stability with dropped transports across Python versions.
+# Set ENABLE_UVLOOP=true to opt back into uvloop on Python < 3.13.
+if (
+    sys.version_info < (3, 13)
+    and getenv("ENABLE_UVLOOP", "").lower() in ("true", "1", "yes")
+    and getenv("DISABLE_UVLOOP", "").lower() not in ("true", "1", "yes")
+):
     try:
         from uvloop import install
 
