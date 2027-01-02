@@ -608,8 +608,7 @@ class TelegramUploader:
             if self._listener.is_cancelled:
                 raise StopTransmission
             try:
-                if not getattr(target_client, "is_connected", True):
-                    await target_client.connect()
+                await TgClient.ensure_connected(target_client)
                 if key == "videos":
                     return await target_client.send_video(
                         chat_id=self._sent_msg.chat.id,
