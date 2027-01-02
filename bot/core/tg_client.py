@@ -1,14 +1,365 @@
 from ast import literal_eval
+from contextlib import suppress
 from pyrogram import Client, enums
 from pyrogram.errors import FloodWait
-from asyncio import Lock, gather, sleep
+from asyncio import (
+    CancelledError,
+    Lock,
+    TimeoutError as AsyncTimeoutError,
+    current_task,
+    gather,
+    get_running_loop,
+    sleep,
+    wait_for,
+)
 from hashlib import sha256
 from inspect import signature
+from time import monotonic
 
 from .. import LOGGER, bot_loop
 from .config_manager import Config
 
 _DB_PARTITION_SALT = b"wzmlx_v3_db_partition_salt"
+_PYROGRAM_PATCH_APPLIED = False
+
+_CLOSED_TRANSPORT_TOKENS = (
+    "handler is closed",
+    "tcptransport",
+    "transport is closed",
+    "connection closed",
+    "connection lost",
+    "connection reset",
+    "broken pipe",
+    "not connected",
+    "socket is closed",
+    "network is unreachable",
+)
+
+
+def _is_closed_runtime_error(exc):
+    if not isinstance(exc, RuntimeError):
+        return False
+    msg = str(exc).lower()
+    return any(token in msg for token in _CLOSED_TRANSPORT_TOKENS)
+
+
+def _is_closed_transport_error(exc):
+    if isinstance(
+        exc,
+        (
+            ConnectionError,
+            BrokenPipeError,
+            ConnectionResetError,
+            ConnectionAbortedError,
+            TimeoutError,
+            AsyncTimeoutError,
+        ),
+    ):
+        return True
+    msg = str(exc).lower()
+    return any(token in msg for token in _CLOSED_TRANSPORT_TOKENS)
+
+
+def _schedule_session_restart(session):
+    if (
+        not getattr(session, "_wz_started", False)
+        or getattr(session, "_wz_closed", False)
+        or getattr(session, "_wz_in_restart", False)
+    ):
+        return
+    existing = getattr(session, "_wz_restart_task", None)
+    if existing is not None and not existing.done():
+        return
+    try:
+        loop = get_running_loop()
+    except RuntimeError:
+        return
+    session._wz_restart_task = loop.create_task(session.restart())
+
+
+async def _wait_session_connected(session, timeout):
+    connected = getattr(session, "is_connected", None)
+    if connected is None:
+        return True
+    deadline = monotonic() + timeout
+    while not connected.is_set():
+        if getattr(session, "_wz_closed", False):
+            return False
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            return False
+        try:
+            await wait_for(connected.wait(), timeout=min(0.5, remaining))
+        except (AsyncTimeoutError, TimeoutError):
+            continue
+    return True
+
+
+def _apply_pyrogram_transport_patch():
+    global _PYROGRAM_PATCH_APPLIED
+    if _PYROGRAM_PATCH_APPLIED:
+        return
+    _PYROGRAM_PATCH_APPLIED = True
+
+    try:
+        from pyrogram.connection.transport.tcp.tcp import TCP
+        from pyrogram.session.session import Session
+    except Exception as exc:
+        LOGGER.warning(f"Skipping Pyrogram transport patch: {exc}")
+        return
+
+    # Increase tight upstream defaults that trigger premature disconnects under upload load.
+    if isinstance(getattr(TCP, "TIMEOUT", None), (int, float)) and TCP.TIMEOUT < 30:
+        TCP.TIMEOUT = 30
+    if (
+        isinstance(getattr(Session, "START_TIMEOUT", None), (int, float))
+        and Session.START_TIMEOUT < 5
+    ):
+        Session.START_TIMEOUT = 5
+    if (
+        isinstance(getattr(Session, "WAIT_TIMEOUT", None), (int, float))
+        and Session.WAIT_TIMEOUT < 30
+    ):
+        Session.WAIT_TIMEOUT = 30
+
+    orig_tcp_send = getattr(TCP, "send", None)
+    if orig_tcp_send is not None:
+
+        async def _safe_tcp_send(self, data):
+            writer = getattr(self, "writer", None)
+            if writer is None:
+                raise ConnectionError("TCP transport is not connected")
+            try:
+                if writer.is_closing():
+                    raise ConnectionError("TCP transport is closed")
+            except RuntimeError as exc:
+                raise ConnectionError(str(exc) or type(exc).__name__) from exc
+            try:
+                return await orig_tcp_send(self, data)
+            except (RuntimeError, OSError) as exc:
+                raise ConnectionError(str(exc) or type(exc).__name__) from exc
+
+        TCP.send = _safe_tcp_send
+
+    orig_tcp_close = getattr(TCP, "close", None)
+    if orig_tcp_close is not None:
+
+        def _safe_tcp_close(self):
+            try:
+                return orig_tcp_close(self)
+            except (RuntimeError, OSError):
+                sock = getattr(self, "socket", None)
+                if sock is not None:
+                    with suppress(OSError):
+                        sock.close()
+
+        TCP.close = _safe_tcp_close
+
+    orig_session_start = getattr(Session, "start", None)
+    orig_session_stop = getattr(Session, "stop", None)
+    orig_session_restart = getattr(Session, "restart", None)
+    orig_session_send = getattr(Session, "send", None)
+    orig_session_invoke = getattr(Session, "invoke", None)
+
+    if orig_session_start is not None:
+
+        async def _safe_session_start(self, *args, **kwargs):
+            is_self_restart = (
+                getattr(self, "_wz_in_restart", False)
+                and current_task() is getattr(self, "_wz_restart_task", None)
+            )
+            if is_self_restart and getattr(self, "_wz_closed", False):
+                raise CancelledError()
+            if not is_self_restart:
+                self._wz_closed = False
+            result = await orig_session_start(self, *args, **kwargs)
+            self._wz_started = True
+            return result
+
+        Session.start = _safe_session_start
+
+    if orig_session_stop is not None:
+
+        async def _safe_session_stop(self, *args, **kwargs):
+            cur = current_task()
+            is_self_restart = (
+                getattr(self, "_wz_in_restart", False)
+                and cur is getattr(self, "_wz_restart_task", None)
+            )
+            if not is_self_restart:
+                self._wz_closed = True
+                self._wz_started = False
+                restart_task = getattr(self, "_wz_restart_task", None)
+                if (
+                    restart_task is not None
+                    and not restart_task.done()
+                    and restart_task is not cur
+                ):
+                    restart_task.cancel()
+                    with suppress(CancelledError, Exception):
+                        await restart_task
+
+            conn = getattr(self, "connection", None)
+            if conn is None or getattr(conn, "protocol", None) is None:
+                connected = getattr(self, "is_connected", None)
+                if connected is not None:
+                    connected.clear()
+                ping_evt = getattr(self, "ping_task_event", None)
+                if ping_evt is not None:
+                    ping_evt.set()
+                for attr in ("ping_task", "network_task"):
+                    task = getattr(self, attr, None)
+                    if task is not None and task is not cur and not task.done():
+                        task.cancel()
+                        with suppress(CancelledError, Exception):
+                            await task
+                if ping_evt is not None:
+                    ping_evt.clear()
+                results = getattr(self, "results", None)
+                if isinstance(results, dict):
+                    for res in list(results.values()):
+                        evt = getattr(res, "event", None)
+                        if evt is not None:
+                            evt.set()
+                return None
+
+            try:
+                return await orig_session_stop(self, *args, **kwargs)
+            except (AttributeError, OSError, RuntimeError):
+                connected = getattr(self, "is_connected", None)
+                if connected is not None:
+                    connected.clear()
+                results = getattr(self, "results", None)
+                if isinstance(results, dict):
+                    for res in list(results.values()):
+                        evt = getattr(res, "event", None)
+                        if evt is not None:
+                            evt.set()
+                return None
+
+        Session.stop = _safe_session_stop
+
+    if orig_session_restart is not None:
+
+        async def _safe_session_restart(self, *args, **kwargs):
+            if getattr(self, "_wz_closed", False) or getattr(
+                self, "_wz_in_restart", False
+            ):
+                return None
+            cur = current_task()
+            self._wz_in_restart = True
+            self._wz_restart_task = cur
+            try:
+                return await orig_session_restart(self, *args, **kwargs)
+            finally:
+                if getattr(self, "_wz_restart_task", None) is cur:
+                    self._wz_in_restart = False
+                    self._wz_restart_task = None
+
+        Session.restart = _safe_session_restart
+
+    if orig_session_send is not None:
+
+        async def _safe_session_send(self, *args, **kwargs):
+            if getattr(self, "_wz_closed", False):
+                raise ConnectionError("Session is closed")
+            try:
+                return await orig_session_send(self, *args, **kwargs)
+            except RuntimeError as exc:
+                if not _is_closed_runtime_error(exc):
+                    raise
+                connected = getattr(self, "is_connected", None)
+                if connected is not None and connected.is_set():
+                    _schedule_session_restart(self)
+                raise ConnectionError(str(exc) or type(exc).__name__) from exc
+            except OSError as exc:
+                connected = getattr(self, "is_connected", None)
+                if (
+                    _is_closed_transport_error(exc)
+                    and connected is not None
+                    and connected.is_set()
+                ):
+                    _schedule_session_restart(self)
+                raise
+
+        Session.send = _safe_session_send
+
+    if orig_session_invoke is not None:
+        invoke_sig = signature(orig_session_invoke)
+        has_retries_param = "retries" in invoke_sig.parameters
+
+        async def _safe_session_invoke(self, query, *args, **kwargs):
+            inner_query = getattr(query, "query", query)
+            qual = getattr(inner_query, "QUALNAME", "")
+            query_name = (
+                ".".join(qual.split(".")[1:]) if qual else type(inner_query).__name__
+            )
+            wait_timeout = max(getattr(self, "WAIT_TIMEOUT", 15) or 15, 15)
+            outer_retries = 2
+
+            for attempt in range(outer_retries + 1):
+                if getattr(self, "_wz_closed", False):
+                    raise ConnectionError(f"Session closed while invoking {query_name}")
+
+                connected = getattr(self, "is_connected", None)
+                if (
+                    getattr(self, "_wz_started", False)
+                    and connected is not None
+                    and not connected.is_set()
+                ):
+                    if not await _wait_session_connected(self, wait_timeout):
+                        if getattr(self, "_wz_closed", False):
+                            raise ConnectionError(
+                                f"Session closed while invoking {query_name}"
+                            )
+                        _schedule_session_restart(self)
+
+                try:
+                    if attempt == 0 or not has_retries_param:
+                        return await orig_session_invoke(self, query, *args, **kwargs)
+                    bound = invoke_sig.bind(self, query, *args, **kwargs)
+                    bound.arguments["retries"] = 2
+                    return await orig_session_invoke(*bound.args, **bound.kwargs)
+                except (OSError, TimeoutError, AsyncTimeoutError, RuntimeError) as exc:
+                    if isinstance(exc, RuntimeError) and not _is_closed_runtime_error(
+                        exc
+                    ):
+                        raise
+                    if getattr(self, "_wz_closed", False):
+                        if (
+                            isinstance(exc, (TimeoutError, AsyncTimeoutError))
+                            and not str(exc)
+                        ):
+                            raise TimeoutError(
+                                f"Timeout invoking {query_name}"
+                            ) from exc
+                        if isinstance(exc, RuntimeError):
+                            raise ConnectionError(
+                                str(exc) or type(exc).__name__
+                            ) from exc
+                        raise
+                    if attempt >= outer_retries:
+                        if (
+                            isinstance(exc, (TimeoutError, AsyncTimeoutError))
+                            and not str(exc)
+                        ):
+                            raise TimeoutError(
+                                f"Timeout invoking {query_name}"
+                            ) from exc
+                        if isinstance(exc, RuntimeError):
+                            raise ConnectionError(
+                                str(exc) or type(exc).__name__
+                            ) from exc
+                        raise
+                    if _is_closed_transport_error(exc) or isinstance(
+                        exc, RuntimeError
+                    ):
+                        _schedule_session_restart(self)
+                    await sleep(min(1.5 * (attempt + 1), 4.0))
+                    if getattr(self, "_wz_started", False):
+                        await _wait_session_connected(self, wait_timeout)
+
+        Session.invoke = _safe_session_invoke
 
 
 def db_partition_id(bot_id):
@@ -36,13 +387,14 @@ class TgClient:
 
     @classmethod
     def wztgClient(cls, *args, proxy=None, **kwargs):
+        _apply_pyrogram_transport_patch()
         kwargs["api_id"] = Config.TELEGRAM_API
         kwargs["api_hash"] = Config.TELEGRAM_HASH
         kwargs["proxy"] = Config.TG_PROXY if proxy is None else proxy
         kwargs["parse_mode"] = enums.ParseMode.HTML
         kwargs["in_memory"] = True
         for param, value in {
-            "max_concurrent_transmissions": 100,
+            "max_concurrent_transmissions": 10,
             "skip_updates": False,
         }.items():
             if param in signature(Client.__init__).parameters:
