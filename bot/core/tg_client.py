@@ -371,6 +371,7 @@ class TgClient:
     _lock = Lock()
     _hlock = Lock()
     _ulock = Lock()
+    _connect_locks = {}
 
     bot = None
     user = None
@@ -384,6 +385,15 @@ class TgClient:
     PARTITION = ""
     IS_PREMIUM_USER = False
     MAX_SPLIT_SIZE = 2097152000
+
+    @classmethod
+    async def ensure_connected(cls, client):
+        if client is None or getattr(client, "is_connected", True):
+            return
+        lock = cls._connect_locks.setdefault(id(client), Lock())
+        async with lock:
+            if not getattr(client, "is_connected", True):
+                await client.connect()
 
     @classmethod
     def wztgClient(cls, *args, proxy=None, **kwargs):
@@ -630,6 +640,7 @@ class TgClient:
                 cls.helper_users = {}
             if clients:
                 await gather(*clients, return_exceptions=True)
+            cls._connect_locks.clear()
             LOGGER.info("All Client(s) stopped")
 
     @classmethod
