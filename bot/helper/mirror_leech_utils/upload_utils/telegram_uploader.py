@@ -1,14 +1,21 @@
-from asyncio import sleep
+from asyncio import TimeoutError as AsyncTimeoutError, sleep
 from logging import getLogger
-from os import path as ospath, walk
+from os import makedirs, path as ospath, walk
+from random import randint
 from re import match as re_match, sub as re_sub
+from shutil import make_archive, move as shutil_move, rmtree as shutil_rmtree
 from time import time
 
 from aioshutil import rmtree
 from natsort import natsorted
 from PIL import Image
 from pyrogram import StopTransmission
-from pyrogram.errors import RPCError
+from pyrogram.errors import FloodWait, RPCError
+
+try:
+    from pyrogram.errors import FloodPremiumWait
+except ImportError:
+    FloodPremiumWait = FloodWait
 from aiofiles.os import (
     path as aiopath,
     remove,
@@ -46,6 +53,89 @@ def _get_doc_style_split_name(file_name):
     if match := re_match(r"(.+)\.part(0*\d+)(\.[^./]+)$", file_name):
         return f"{match.group(1)}{match.group(3)}.{match.group(2)}"
     return file_name
+
+
+def _get_image_size(thumb_path):
+    with Image.open(thumb_path) as img:
+        return img.size
+
+
+def _zip_images_in_folder(path):
+    if not ospath.isdir(path):
+        return None
+    img_exts = (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".tif", ".tiff")
+    pack_name = "Images_Pack"
+    pack_path = ospath.join(path, pack_name)
+    has_images = False
+
+    for root, _, files in walk(path):
+        if pack_name in root:
+            continue
+        for file in files:
+            ext = ospath.splitext(file)[1].lower()
+            if ext not in img_exts:
+                continue
+            if not ospath.exists(pack_path):
+                makedirs(pack_path)
+            file_path = ospath.join(root, file)
+            target_file = ospath.join(pack_path, file)
+            if ospath.exists(target_file):
+                base, extension = ospath.splitext(file)
+                target_file = ospath.join(
+                    pack_path, f"{base}_{randint(1, 999)}{extension}"
+                )
+            try:
+                shutil_move(file_path, target_file)
+                has_images = True
+            except Exception as e:
+                LOGGER.error(f"Failed to move image: {e}")
+
+    if has_images:
+        make_archive(pack_path, "zip", pack_path)
+        shutil_rmtree(pack_path)
+        return pack_name
+    return None
+
+
+def _is_retryable_upload_error(err):
+    if isinstance(
+        err, (OSError, TimeoutError, AsyncTimeoutError, ConnectionError)
+    ):
+        return True
+    err_lower = str(err).lower()
+    if isinstance(err, RuntimeError) and any(
+        token in err_lower
+        for token in (
+            "handler is closed",
+            "tcptransport",
+            "transport is closed",
+            "connection closed",
+            "connection lost",
+            "connection reset",
+            "broken pipe",
+            "not connected",
+        )
+    ):
+        return True
+    if isinstance(err, RPCError):
+        err_id = str(getattr(err, "ID", "") or "").upper()
+        err_upper = str(err).upper()
+        err_code = getattr(err, "CODE", 0)
+        if err_code in (500, 503):
+            return True
+        if any(
+            token in err_id or token in err_upper
+            for token in (
+                "FILE_PART",
+                "INTERNAL",
+                "TIMEOUT",
+                "SERVER_ERROR",
+                "RPC_CALL_FAIL",
+                "NETWORK_MIGRATE",
+            )
+        ):
+            return True
+    return False
 
 
 class TelegramUploader:
@@ -358,8 +448,9 @@ class TelegramUploader:
         except StopTransmission:
             return None
         except Exception as err:
-            LOGGER.error(f"{err}. Path: {f_path}", exc_info=True)
-            self._error = str(err)
+            err_msg = str(err) or type(err).__name__
+            LOGGER.error(f"{err_msg}. Path: {f_path}", exc_info=True)
+            self._error = err_msg
             self._corrupted += 1
             return None
         finally:
@@ -374,46 +465,11 @@ class TelegramUploader:
             return
 
         # --- START: AUTO-ZIP IMAGES ---
-        import shutil
-        import os
-        
-        # Only run this if the download is a folder (not a single file)
-        if ospath.isdir(self._path):
-            img_exts = ['.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif', '.tif', '.tiff']
-            pack_name = "Images_Pack"
-            pack_path = ospath.join(self._path, pack_name)
-            has_images = False
-
-            # Walk through the folder to find images
-            for root, dirs, files in os.walk(self._path):
-                if pack_name in root: continue # Don't scan the folder we are creating
-                
-                for file in files:
-                    ext = ospath.splitext(file)[1].lower()
-                    if ext in img_exts:
-                        if not ospath.exists(pack_path):
-                            os.makedirs(pack_path)
-                        
-                        file_path = ospath.join(root, file)
-                        target_file = ospath.join(pack_path, file)
-                        
-                        # Handle duplicate filenames
-                        if ospath.exists(target_file):
-                            base, extension = ospath.splitext(file)
-                            import random
-                            target_file = ospath.join(pack_path, f"{base}_{random.randint(1,999)}{extension}")
-                            
-                        try:
-                            shutil.move(file_path, target_file)
-                            has_images = True
-                        except Exception as e:
-                            LOGGER.error(f"Failed to move image: {e}")
-
-            # If images were found, Zip them and delete the raw folder
-            if has_images:
-                LOGGER.info(f"Found images! Zipping them into {pack_name}.zip to avoid flood limit.")
-                shutil.make_archive(pack_path, 'zip', pack_path)
-                shutil.rmtree(pack_path)
+        zipped_pack = await sync_to_async(_zip_images_in_folder, self._path)
+        if zipped_pack:
+            LOGGER.info(
+                f"Found images! Zipping them into {zipped_pack}.zip to avoid flood limit."
+            )
         # --- END: AUTO-ZIP IMAGES ---
 
         is_log_del = False
@@ -483,8 +539,9 @@ class TelegramUploader:
                     if self._listener.is_cancelled:
                         return
                 except Exception as err:
-                    LOGGER.error(f"{err}. Path: {f_path}", exc_info=True)
-                    self._error = str(err)
+                    err_msg = str(err) or type(err).__name__
+                    LOGGER.error(f"{err_msg}. Path: {f_path}", exc_info=True)
+                    self._error = err_msg
                     self._corrupted += 1
                     if self._listener.is_cancelled:
                         return
@@ -519,6 +576,15 @@ class TelegramUploader:
         )
         return
 
+    async def _sleep_unless_cancelled(self, delay):
+        remaining = float(delay)
+        while remaining > 0:
+            if self._listener.is_cancelled:
+                raise StopTransmission
+            step = min(0.5, remaining)
+            await sleep(step)
+            remaining -= step
+
     async def _telegram_upload(
         self,
         cap_mono,
@@ -534,47 +600,85 @@ class TelegramUploader:
     ):
         target_client = TgClient.user if self._user_session else self._listener.client
         self._client = target_client
-        return await target_client.send_video(
-            chat_id=self._sent_msg.chat.id,
-            video=f_path or self._up_path,
-            caption=cap_mono,
-            duration=duration or 0,
-            width=width or 480,
-            height=height or 320,
-            thumb=thumb if thumb and thumb != "none" else None,
-            supports_streaming=True,
-            file_name=file_name or ospath.basename(f_path or self._up_path),
-            disable_notification=True,
-            reply_to_message_id=self._sent_msg.id,
-            progress=self._on_upload_progress,
-        ) if key == "videos" else await target_client.send_audio(
-            chat_id=self._sent_msg.chat.id,
-            audio=f_path or self._up_path,
-            caption=cap_mono,
-            duration=duration or 0,
-            performer=artist or "",
-            title=title or "",
-            thumb=thumb if thumb and thumb != "none" else None,
-            file_name=file_name or ospath.basename(f_path or self._up_path),
-            disable_notification=True,
-            reply_to_message_id=self._sent_msg.id,
-            progress=self._on_upload_progress,
-        ) if key == "audios" else await target_client.send_document(
-            chat_id=self._sent_msg.chat.id,
-            document=f_path or self._up_path,
-            caption=cap_mono,
-            thumb=thumb if thumb and thumb != "none" else None,
-            disable_notification=True,
-            reply_to_message_id=self._sent_msg.id,
-            progress=self._on_upload_progress,
-        ) if key == "documents" else await target_client.send_photo(
-            chat_id=self._sent_msg.chat.id,
-            photo=f_path or self._up_path,
-            caption=cap_mono,
-            disable_notification=True,
-            reply_to_message_id=self._sent_msg.id,
-            progress=self._on_upload_progress,
-        )
+        media_path = f_path or self._up_path
+        safe_thumb = thumb if thumb and thumb != "none" else None
+        max_retries = 3
+
+        for attempt in range(max_retries + 1):
+            if self._listener.is_cancelled:
+                raise StopTransmission
+            try:
+                if not getattr(target_client, "is_connected", True):
+                    await target_client.connect()
+                if key == "videos":
+                    return await target_client.send_video(
+                        chat_id=self._sent_msg.chat.id,
+                        video=media_path,
+                        caption=cap_mono,
+                        duration=duration or 0,
+                        width=width or 480,
+                        height=height or 320,
+                        thumb=safe_thumb,
+                        supports_streaming=True,
+                        file_name=file_name or ospath.basename(media_path),
+                        disable_notification=True,
+                        reply_to_message_id=self._sent_msg.id,
+                        progress=self._on_upload_progress,
+                    )
+                if key == "audios":
+                    return await target_client.send_audio(
+                        chat_id=self._sent_msg.chat.id,
+                        audio=media_path,
+                        caption=cap_mono,
+                        duration=duration or 0,
+                        performer=artist or "",
+                        title=title or "",
+                        thumb=safe_thumb,
+                        file_name=file_name or ospath.basename(media_path),
+                        disable_notification=True,
+                        reply_to_message_id=self._sent_msg.id,
+                        progress=self._on_upload_progress,
+                    )
+                if key == "documents":
+                    return await target_client.send_document(
+                        chat_id=self._sent_msg.chat.id,
+                        document=media_path,
+                        caption=cap_mono,
+                        thumb=safe_thumb,
+                        disable_notification=True,
+                        reply_to_message_id=self._sent_msg.id,
+                        progress=self._on_upload_progress,
+                    )
+                return await target_client.send_photo(
+                    chat_id=self._sent_msg.chat.id,
+                    photo=media_path,
+                    caption=cap_mono,
+                    disable_notification=True,
+                    reply_to_message_id=self._sent_msg.id,
+                    progress=self._on_upload_progress,
+                )
+            except StopTransmission:
+                raise
+            except (FloodWait, FloodPremiumWait) as err:
+                if self._listener.is_cancelled or attempt >= max_retries:
+                    raise
+                LOGGER.warning(
+                    f"FloodWait during upload ({err.value}s), retry {attempt + 1}/{max_retries} for {ospath.basename(media_path)}"
+                )
+                await self._sleep_unless_cancelled(err.value)
+            except Exception as err:
+                if (
+                    self._listener.is_cancelled
+                    or attempt >= max_retries
+                    or not _is_retryable_upload_error(err)
+                ):
+                    raise
+                wait_sec = min(3 * (attempt + 1), 10)
+                err_msg = str(err) or type(err).__name__
+                LOGGER.warning(
+                    f"Transient upload error ({type(err).__name__}: {err_msg}), retrying {attempt + 1}/{max_retries} in {wait_sec}s for {ospath.basename(media_path)}"
+                )
+                await self._sleep_unless_cancelled(wait_sec)
 
     async def _upload_file(self, cap_mono, file, o_path, force_document=False):
         if self._sent_msg is None:
@@ -640,8 +744,7 @@ class TelegramUploader:
                 if thumb is None:
                     thumb = await get_video_thumbnail(o_path, duration)
                 if thumb is not None and thumb != "none":
-                    with Image.open(thumb) as img:
-                        width, height = img.size
+                    width, height = await sync_to_async(_get_image_size, thumb)
                 else:
                     width = 480
                     height = 320
@@ -751,7 +854,8 @@ class TelegramUploader:
             ):
                 await remove(thumb)
             err_type = "RPCError: " if isinstance(err, RPCError) else ""
-            LOGGER.error(f"{err_type}{err}. Path: {o_path}", exc_info=True)
+            err_msg = str(err) or type(err).__name__
+            LOGGER.error(f"{err_type}{err_msg}. Path: {o_path}", exc_info=True)
             raise err
 
     @property
